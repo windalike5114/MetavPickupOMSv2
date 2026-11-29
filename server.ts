@@ -13,6 +13,7 @@ import { sendEmail, sendBulkEmails } from './src/lib/mailer';
 import { isValidDateString } from './src/lib/firebase';
 import { authenticate, loginUser } from './src/lib/auth';
 import { SUPER_ADMINS, isSuperAdmin } from './src/lib/auth-shared';
+import { MAX_PUTBACK_SKU_LENGTH, MAX_PUTBACK_SKU_ROWS, type PutbackLocationRow } from './src/lib/putbackLocations';
 import cron from "node-cron";
 import { generateAndSendDailyReport } from "./src/services/reportService";
 import { DateTime } from "luxon";
@@ -1413,13 +1414,72 @@ async function startServer() {
   const canManageReservations = (user: any) =>
     isFrontDeskRole(user) || (user.roleTemplate || user.role) === "Sales";
 
-  const canAccessReservationWarehouse = (req: any, warehouseId: string) => {
+  const canAccessCounterPickupWarehouse = (req: any, warehouseId: string) => {
     const allowed: string[] = req.user.allowedWarehouses || [];
     return typeof warehouseId === "string" && warehouseId.length > 0 && warehouseId !== "*" &&
       (!isCnPortalRequest(req) || ["AKL", "CHC"].includes(warehouseId)) &&
       (!req.selectedWarehouse || req.selectedWarehouse === warehouseId) &&
       (isSuperAdmin(req.user.username || "") || allowed.includes("*") || allowed.includes(warehouseId));
   };
+
+  app.post("/api/counter-pickups/putback-locations", authenticate, async (req: any, res) => {
+    if (!isWarehouseRole(req.user) || isCnPortalRequest(req)) {
+      return res.status(403).json({ success: false, error: "Warehouse access required." });
+    }
+    const warehouseId = normalizeWarehouseId(req.body?.warehouseId);
+    if (!warehouseId) {
+      return res.status(400).json({ success: false, error: "Select a warehouse." });
+    }
+    if (!canAccessCounterPickupWarehouse(req, warehouseId)) {
+      return res.status(403).json({ success: false, error: "You do not have access to this warehouse." });
+    }
+
+    const input = req.body?.skus;
+    if (!Array.isArray(input) || input.length > MAX_PUTBACK_SKU_ROWS ||
+      input.some(value => typeof value !== "string" || value.length > MAX_PUTBACK_SKU_LENGTH || /[\t\r\n]/.test(value)) ||
+      !input.some(value => value.trim())) {
+      return res.status(400).json({ success: false, error: "Invalid SKU column." });
+    }
+    const skus: string[] = input.map(value => value.trim());
+    const uniqueSkus = [...new Set(skus.filter(Boolean).map(sku => sku.toUpperCase()))];
+
+    const currentDb = await initDb();
+    if (!currentDb) return res.status(503).json({ success: false, error: "Database not initialized" });
+
+    try {
+      const catalog = currentDb.collection("skus");
+      const batchSize = 30;
+      const batches = Array.from({ length: Math.ceil(uniqueSkus.length / batchSize) }, (_, i) =>
+        uniqueSkus.slice(i * batchSize, (i + 1) * batchSize)
+      );
+      const snapshots = await Promise.all(batches.map(batch =>
+        catalog.where("sku", "in", batch).select("sku", "location", "locations").get()
+      ));
+      const locationsBySku = new Map<string, Set<string>>();
+      for (const snapshot of snapshots) {
+        for (const doc of snapshot.docs) {
+          const data = doc.data();
+          const locations = locationsBySku.get(data.sku) ?? new Set<string>();
+          // ECPP stores the legacy location as the Auckland location.
+          const location = normalizeLocationValue(data.locations?.[warehouseId]) ||
+            (warehouseId === "AKL" ? normalizeLocationValue(data.location) : "");
+          if (location && location !== "N/A" && location !== "NOT_ASSIGNED") locations.add(location);
+          locationsBySku.set(data.sku, locations);
+        }
+      }
+
+      const rows: PutbackLocationRow[] = skus.map(sku => {
+        if (!sku) return { sku, location: "" };
+        const locations = locationsBySku.get(sku.toUpperCase());
+        if (!locations) return { sku, location: "SKU not found" };
+        return { sku, location: locations.size ? [...locations].sort().join(" / ") : "No location assigned" };
+      });
+      return res.json({ success: true, rows });
+    } catch (error) {
+      console.error("Putback location lookup failed:", error);
+      return res.status(500).json({ success: false, error: "Could not look up SKU locations. Try again." });
+    }
+  });
 
   app.get("/api/counter-pickups/reservations", authenticate, async (req: any, res) => {
     if (!canManageReservations(req.user) && !isWarehouseRole(req.user) && !hasPermission(req.user, "Manage Picking")) {
@@ -1431,7 +1491,7 @@ async function startServer() {
       const active = currentDb.collection("counter_pickup_reservations").where("reservationStatus", "==", "Reserved");
       const snapshot = await (req.selectedWarehouse ? active.where("warehouseId", "==", req.selectedWarehouse) : active).get();
       const reservations = snapshot.docs.map(doc => doc.data())
-        .filter(row => canAccessReservationWarehouse(req, row.warehouseId))
+        .filter(row => canAccessCounterPickupWarehouse(req, row.warehouseId))
         .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
       return res.json({ success: true, reservations });
     } catch (error) {
@@ -1464,7 +1524,7 @@ async function startServer() {
         const snapshot = await tx.get(reservation);
         const data = snapshot.data();
         if (!data) return { status: 404, error: "Reservation not found" };
-        if (!canAccessReservationWarehouse(req, data.warehouseId)) return { status: 403, error: "Warehouse access required" };
+        if (!canAccessCounterPickupWarehouse(req, data.warehouseId)) return { status: 403, error: "Warehouse access required" };
         if ((action === "send" && data.reservationStatus === "Sent") ||
             (action === "release" && data.reservationStatus === "Released")) {
           return { status: 200, pickupId: data.pickupId || (action === "send" ? id : undefined) };
@@ -1536,7 +1596,7 @@ async function startServer() {
       const warehouseId = requestedWh || (req.user.allowedWarehouses || [])[0] || "";
 
       if (!warehouseId) return res.status(400).json({ success: false, error: "Warehouse is required" });
-      if (reserve && (isCnPortalRequest(req) || !canAccessReservationWarehouse(req, warehouseId))) {
+      if (reserve && (isCnPortalRequest(req) || !canAccessCounterPickupWarehouse(req, warehouseId))) {
         return res.status(403).json({ success: false, error: "Warehouse access required" });
       }
       const normalizedItems = incomingItems.length > 0

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Archive, CheckCircle2, Clock, MapPin, Package, RotateCcw, Search } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
+import { PutbackLocationLookup } from '../components/PutbackLocationLookup';
 import { useAuth } from '../components/AuthProvider';
 import { CounterPickup } from '../types';
 import { cn, formatDate } from '../utils';
@@ -11,6 +12,7 @@ export const PutbackTasks: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [showLocationLookup, setShowLocationLookup] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
   const sentinelRef = React.useRef<HTMLDivElement>(null);
 
@@ -91,6 +93,18 @@ export const PutbackTasks: React.FC = () => {
         subtitle={`Warehouse return-to-shelf tasks for ${activeWarehouse || 'selected warehouse'}.`}
         icon={RotateCcw}
         isScrolled={isScrolled}
+        actions={canAccessPutback && token && (
+          <button
+            type="button"
+            aria-expanded={showLocationLookup}
+            aria-controls={showLocationLookup ? 'putback-location-lookup' : undefined}
+            onClick={() => setShowLocationLookup(open => !open)}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <MapPin className="size-4" />
+            SKU Location Lookup
+          </button>
+        )}
       />
 
       <div className="flex-1 overflow-y-auto p-4 md:p-8">
@@ -103,6 +117,14 @@ export const PutbackTasks: React.FC = () => {
             </div>
           ) : (
           <>
+          {showLocationLookup && token && (
+            <PutbackLocationLookup
+              key={activeWarehouse}
+              token={token}
+              activeWarehouse={activeWarehouse}
+              allowedWarehouses={profile?.allowedWarehouses ?? []}
+            />
+          )}
           <div className="bg-white p-4 rounded-2xl border border-slate-100 shadow-sm">
             <div className="relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
